@@ -1,21 +1,23 @@
 import { Component, computed, OnInit, signal, OnDestroy, HostListener } from '@angular/core';
-import { CommonModule, NgOptimizedImage } from '@angular/common';
+import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
-import { Router } from '@angular/router';
-import { Subject, takeUntil, debounceTime, distinctUntilChanged } from 'rxjs';
+import { Router, RouterLink } from '@angular/router';
+import { Subject, takeUntil, debounceTime, distinctUntilChanged, switchMap, forkJoin, map } from 'rxjs';
 import { Product } from '../../services/models/product.models';
 import { ProductService } from '../../services/product.service';
 import { OrderService } from '../../services/order.service';
 import { AuthService } from '../../services/auth.service';
-import Swal from 'sweetalert2';
+import { DialogService } from '../../services/dialog.service';
+import { APP_CONFIG } from '../../config/app.config';
+import { BrowserStorageService } from '../../services/browser-storage.service';
+import { normalizeProductImage } from '../../utils/image-price.utils';
 
 // Constants
-const DEFAULT_ITEMS_PER_PAGE = 8;
+const DEFAULT_ITEMS_PER_PAGE = 4;
 const SEARCH_DEBOUNCE_TIME = 300;
-const TAX_RATE = 0.08;
+const TAX_RATE = APP_CONFIG.TAX_RATE;
 const MAX_VISIBLE_PAGES = 7;
 const ALL_CATEGORIES = 'Todas';
-const DEFAULT_PRODUCT_IMAGE = '/vacuna.jpg';
 
 // Interfaces
 interface ProductFilters {
@@ -31,10 +33,15 @@ interface PaginationInfo {
   total: number;
 }
 
+interface GuestCartItem {
+  productId: number;
+  quantity: number;
+}
+
 @Component({
   selector: 'app-home',
   standalone: true,
-  imports: [CommonModule, FormsModule],//, NgOptimizedImage],
+  imports: [CommonModule, FormsModule, RouterLink],
   templateUrl: './home.component.html',
   styleUrl: './home.component.css'
 })
@@ -50,6 +57,13 @@ export class HomeComponent implements OnInit, OnDestroy {
   readonly isLoading = signal(false);
   readonly isLoggedIn = signal(false);
   readonly productQuantities = signal<Map<number, number>>(new Map());
+  readonly cartFeedback = signal('');
+  readonly guestCart = signal<GuestCartItem[]>([]);
+  readonly serverCartItemCount = signal(0);
+  readonly showCartMiniSummary = signal(false);
+  readonly cartItemCount = computed(() =>
+    this.serverCartItemCount() + this.guestCart().reduce((count, item) => count + item.quantity, 0)
+  );
   heroOpacity = signal(1);
   heroScale = signal(1);
   heroTranslateY = signal(0);
@@ -59,6 +73,7 @@ export class HomeComponent implements OnInit, OnDestroy {
   private currentOrderId: number | null = null;
   private readonly destroy$ = new Subject<void>();
   private readonly searchSubject = new Subject<string>();
+  private authStateIntervalId: ReturnType<typeof setInterval> | null = null;
 
   // Computed properties
   readonly totalPages = computed(() =>
@@ -84,8 +99,11 @@ export class HomeComponent implements OnInit, OnDestroy {
     private readonly router: Router,
     private readonly productService: ProductService,
     private readonly orderService: OrderService,
-    private readonly authService: AuthService
+    private readonly authService: AuthService,
+    private readonly dialogService: DialogService,
+    private readonly storageService: BrowserStorageService = new BrowserStorageService()
   ) {
+    this.guestCart.set(this.readGuestCart());
     this.setupSearchDebounce();
   }
 
@@ -97,7 +115,7 @@ export class HomeComponent implements OnInit, OnDestroy {
     try {
       this.isLoading.set(true);
       await Promise.all([
-        this.initializeCurrentOrder(),
+        this.isLoggedIn() ? this.initializeCurrentOrder() : Promise.resolve(),
         this.loadCategories()
       ]);
       this.fetchFilteredProducts();
@@ -109,6 +127,9 @@ export class HomeComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    if (this.authStateIntervalId) {
+      clearInterval(this.authStateIntervalId);
+    }
     this.destroy$.next();
     this.destroy$.complete();
   }
@@ -200,7 +221,6 @@ export class HomeComponent implements OnInit, OnDestroy {
     if (this.isValidPage(page)) {
       this.currentPage.set(page);
       this.fetchFilteredProducts();
-      this.scrollToProducts();
     }
   }
 
@@ -215,17 +235,11 @@ export class HomeComponent implements OnInit, OnDestroy {
   goToCart(): void {
     // Check if user is logged in before accessing cart
     if (!this.isLoggedIn()) {
-      Swal.fire({
-        icon: 'warning',
-        title: 'Inicio de sesión requerido',
-        text: 'Debes iniciar sesión para acceder al carrito',
-        showCancelButton: true,
-        confirmButtonText: 'Iniciar sesión',
-        cancelButtonText: 'Cancelar',
-        confirmButtonColor: '#4a6fa5',
-        cancelButtonColor: '#6c7b95'
-      }).then((result) => {
-        if (result.isConfirmed) {
+      this.dialogService.confirm(
+        'Debes iniciar sesión para continuar.',
+        'Inicio de sesión requerido'
+      ).then(confirmed => {
+        if (confirmed) {
           this.login();
         }
       });
@@ -250,15 +264,12 @@ export class HomeComponent implements OnInit, OnDestroy {
     // Note: This might need to be moved to a callback after actual login success
     setTimeout(() => {
       if (this.isLoggedIn()) {
-        Swal.fire({
-          icon: 'success',
-          title: '¡Inicio de sesión exitoso!',
-          text: 'Has iniciado sesión correctamente',
-          timer: 2000,
-          showConfirmButton: false,
-          toast: true,
-          position: 'top-end'
-        });
+        this.dialogService.alert(
+          'Has iniciado sesión correctamente',
+          '¡Inicio de sesión exitoso!',
+          'success',
+          2000
+        );
       }
     }, 1000);
   }
@@ -268,99 +279,150 @@ export class HomeComponent implements OnInit, OnDestroy {
     this.updateLoginState();
 
     // Show logout success message
-    Swal.fire({
-      icon: 'success',
-      title: '¡Sesión cerrada!',
-      text: 'Has cerrado sesión exitosamente',
-      timer: 2000,
-      showConfirmButton: false,
-      toast: true,
-      position: 'top-end'
-    });
+    this.dialogService.alert(
+      'Has cerrado sesión exitosamente',
+      '¡Sesión cerrada!',
+      'success',
+      2000
+    );
 
     this.router.navigate(['/']).then();
   }
 
   // Product Methods
-  addToCart(productId: number, quantity: number = 1): void {
-    // Check if user is logged in before adding to cart
+  addToCart(productId: number, quantity: number = 1, event?: Event): void {
+    const product = this.products().find(candidate => candidate.id === productId);
+    const availableStock = product?.stock;
+    if (availableStock === 0) {
+      this.cartFeedback.set('Producto sin stock disponible');
+      return;
+    }
+    const maxQuantity = Math.min(100, availableStock ?? 100);
+    const validQuantity = Math.max(1, Math.min(quantity, maxQuantity));
+    if (validQuantity < quantity) {
+      this.cartFeedback.set(`Stock disponible: ${availableStock} unidades`);
+    }
+
     if (!this.isLoggedIn()) {
-      Swal.fire({
-        icon: 'warning',
-        title: 'Inicio de sesión requerido',
-        text: 'Debes iniciar sesión para añadir productos al carrito',
-        showCancelButton: true,
-        confirmButtonText: 'Iniciar sesión',
-        cancelButtonText: 'Cancelar',
-        confirmButtonColor: '#4a6fa5',
-        cancelButtonColor: '#6c7b95'
-      }).then((result) => {
-        if (result.isConfirmed) {
-          this.login();
-        }
-      });
+      this.addGuestCartItem(productId, validQuantity);
+      this.showCartMiniSummary.set(true);
+      this.animateCardToCart(productId, event);
       return;
     }
 
-    // Check if quantity exceeds maximum
-    if (quantity > 100) {
-      Swal.fire({
-        icon: 'warning',
-        title: 'Cantidad máxima excedida',
-        text: 'No puedes añadir más de 100 productos al carrito',
-        confirmButtonText: 'Entendido',
-        confirmButtonColor: '#4a6fa5'
-      });
-      return;
-    }
+    this.addItemToCurrentOrder(productId, validQuantity, event);
+  }
 
-    if (!this.currentOrderId) {
-      console.error('No current order available');
-      return;
-    }
+  private addItemToCurrentOrder(productId: number, quantity: number, event?: Event): void {
+    const addItem = (orderId: number) => this.orderService.addItemToOrder(orderId, productId, quantity);
+    const request = this.currentOrderId
+      ? addItem(this.currentOrderId)
+      : this.orderService.getCurrentOrder().pipe(
+          takeUntil(this.destroy$),
+          switchMap(response => {
+            const currentOrder = Array.isArray(response?.data) ? response.data[0] : response?.data;
+            const orderId = Number(currentOrder?.id);
+            if (!Number.isInteger(orderId) || orderId < 1) {
+              throw new Error('No active cart was returned by the backend');
+            }
+            this.currentOrderId = orderId;
+            return addItem(orderId);
+          })
+        );
 
-    this.orderService.addItemToOrder(this.currentOrderId, productId, quantity)
+    request
       .pipe(takeUntil(this.destroy$))
       .subscribe({
         next: (response) => {
           if (response.success) {
+            this.serverCartItemCount.update(count => count + quantity);
+            this.showCartMiniSummary.set(true);
             // Reset quantity to 1 after successful add
             this.updateProductQuantity(productId, 1);
-
-            // Show success message
-            Swal.fire({
-              icon: 'success',
-              title: '¡Producto añadido!',
-              text: 'El producto se ha añadido al carrito exitosamente',
-              timer: 2000,
-              showConfirmButton: false,
-              toast: true,
-              position: 'top-end'
-            });
+            this.cartFeedback.set('Producto añadido al carrito');
+            this.animateCardToCart(productId, event);
           } else {
             console.error('Failed to add item:', response.message);
           }
         },
         error: (error) => {
           console.error('Error adding item:', error);
+          this.dialogService.alert(
+            'No se pudo añadir el producto al carrito. Intenta nuevamente.',
+            'Error al añadir producto',
+            'warning'
+          );
         }
       });
   }
 
+  private animateCardToCart(productId: number, event?: Event): void {
+    const trigger = event?.currentTarget as HTMLElement | null;
+    const sourceCard = trigger?.closest<HTMLElement>('.product-card')
+      ?? document.querySelector<HTMLElement>(`[data-product-id="${productId}"]`);
+    const destination = document.querySelector<HTMLElement>('#cart-destination');
+
+    if (!sourceCard || !destination) {
+      return;
+    }
+
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const sourceRect = sourceCard.getBoundingClientRect();
+    const destinationRect = destination.getBoundingClientRect();
+    const flyingCard = sourceCard.cloneNode(true) as HTMLElement;
+    const startX = sourceRect.left;
+    const startY = sourceRect.top;
+    const sourceCenterX = sourceRect.left + sourceRect.width / 2;
+    const sourceCenterY = sourceRect.top + sourceRect.height / 2;
+    const destinationCenterX = destinationRect.left + destinationRect.width / 2;
+    const destinationCenterY = destinationRect.top + destinationRect.height / 2;
+    const travelX = destinationCenterX - sourceCenterX;
+    const travelY = destinationCenterY - sourceCenterY;
+
+    flyingCard.classList.add('product-card-flight');
+    Object.assign(flyingCard.style, {
+      left: `${startX}px`,
+      top: `${startY}px`,
+      width: `${sourceRect.width}px`,
+      height: `${sourceRect.height}px`
+    });
+    document.body.appendChild(flyingCard);
+
+    const animation = flyingCard.animate([
+      { transform: 'translate3d(0, 0, 0) scale(1)', opacity: 1 },
+      {
+        transform: prefersReducedMotion
+          ? 'translate3d(0, 0, 0) scale(1)'
+          : `translate3d(${travelX}px, ${travelY}px, 0) scale(0.04)`,
+        opacity: prefersReducedMotion ? 0 : 0.15
+      }
+    ], {
+      duration: prefersReducedMotion ? 180 : 650,
+      easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+      fill: 'forwards'
+    });
+
+    animation.finished.then(() => flyingCard.remove()).catch(() => flyingCard.remove());
+  }
+
   updateProductQuantity(productId: number, quantity: number): void {
     const minQuantity = 1;
-    const maxQuantity = 100;
+    const product = this.products().find(candidate => candidate.id === productId);
+    const stockLimit = product?.stock;
+    const maxQuantity = stockLimit == null ? 100 : Math.min(100, stockLimit);
 
-    // Show alert if trying to exceed maximum
-    if (quantity > maxQuantity) {
-      Swal.fire({
-        icon: 'warning',
-        title: 'Cantidad máxima excedida',
-        text: 'No puedes seleccionar más de 100 productos',
-        confirmButtonText: 'Entendido',
-        confirmButtonColor: '#4a6fa5'
-      });
+    if (maxQuantity < minQuantity) {
+      this.cartFeedback.set('Producto sin stock disponible');
       return;
+    }
+
+    if (quantity > maxQuantity) {
+      this.cartFeedback.set(`Stock máximo disponible: ${maxQuantity} unidades`);
+      this.dialogService.alert(
+        `Solo hay ${maxQuantity} unidades disponibles`,
+        'Límite de stock',
+        'warning'
+      );
     }
 
     const validQuantity = Math.max(minQuantity, Math.min(maxQuantity, quantity));
@@ -372,6 +434,11 @@ export class HomeComponent implements OnInit, OnDestroy {
     });
   }
 
+  getProductMaxQuantity(productId: number): number {
+    const stock = this.products().find(product => product.id === productId)?.stock;
+    return Math.max(0, Math.min(100, stock ?? 100));
+  }
+
   getProductQuantity(productId: number): number {
     return this.productQuantities().get(productId) || 1;
   }
@@ -380,19 +447,9 @@ export class HomeComponent implements OnInit, OnDestroy {
     const target = event.target as HTMLInputElement;
     const value = parseInt(target.value, 10);
 
-    if (!isNaN(value) && value >= 1 && value <= 100) {
+    if (!isNaN(value) && value >= 1) {
       this.updateProductQuantity(productId, value);
-    } else if (value > 100) {
-      // Show alert and reset to max value
-      Swal.fire({
-        icon: 'warning',
-        title: 'Cantidad máxima excedida',
-        text: 'No puedes seleccionar más de 100 productos',
-        confirmButtonText: 'Entendido',
-        confirmButtonColor: '#4a6fa5'
-      });
-      target.value = '100';
-      this.updateProductQuantity(productId, 100);
+      target.value = this.getProductQuantity(productId).toString();
     } else {
       // Reset to current value if invalid
       target.value = this.getProductQuantity(productId).toString();
@@ -404,30 +461,7 @@ export class HomeComponent implements OnInit, OnDestroy {
   }
 
   getProductImage(product: Product | null | undefined): string {
-    return this.normalizeProductImage(product?.image);
-  }
-
-  requestQuote(): void {
-    return
-  }
-
-  private normalizeProductImage(image?: string | null): string {
-    const safeImage = image?.trim();
-
-    if (!safeImage) {
-      return DEFAULT_PRODUCT_IMAGE;
-    }
-
-    if (
-      safeImage.startsWith('http://') ||
-      safeImage.startsWith('https://') ||
-      safeImage.startsWith('/') ||
-      safeImage.startsWith('data:')
-    ) {
-      return safeImage;
-    }
-
-    return `/${safeImage.replace(/^\.?\//, '')}`;
+    return normalizeProductImage(product?.image);
   }
 
   // Private Helper Methods
@@ -448,18 +482,34 @@ export class HomeComponent implements OnInit, OnDestroy {
     // Listen for storage changes to detect login/logout from other tabs
     window.addEventListener('storage', (event) => {
       if (event.key === 'token') {
-        this.updateLoginState();
+        this.handleAuthStateChange();
       }
     });
 
     // Set up periodic check for auth state changes
-    setInterval(() => {
-      this.updateLoginState();
+    this.authStateIntervalId = setInterval(() => {
+      this.handleAuthStateChange();
     }, 1000);
   }
 
   private updateLoginState(): void {
     this.isLoggedIn.set(this.authService.isLoggedIn());
+  }
+
+  private handleAuthStateChange(): void {
+    const wasLoggedIn = this.isLoggedIn();
+    const isLoggedIn = this.authService.isLoggedIn();
+    this.isLoggedIn.set(isLoggedIn);
+
+    if (!isLoggedIn) {
+      this.currentOrderId = null;
+      this.serverCartItemCount.set(0);
+      return;
+    }
+
+    if (!wasLoggedIn && isLoggedIn) {
+      void this.initializeCurrentOrder();
+    }
   }
 
   private async initializeCurrentOrder(): Promise<void> {
@@ -468,8 +518,14 @@ export class HomeComponent implements OnInit, OnDestroy {
         .pipe(takeUntil(this.destroy$))
         .subscribe({
           next: (order: any) => {
-            const currentOrder = order?.data?.[0];
+            const currentOrder = Array.isArray(order?.data) ? order.data[0] : order?.data;
             this.currentOrderId = currentOrder?.id || null;
+            this.serverCartItemCount.set((currentOrder?.items || []).reduce(
+              (count: number, item: { quantity?: number }) => count + Number(item.quantity || 0), 0
+            ));
+            if (this.currentOrderId && this.guestCart().length) {
+              this.syncGuestCart(this.currentOrderId);
+            }
             resolve();
           },
           error: (error) => {
@@ -487,7 +543,7 @@ export class HomeComponent implements OnInit, OnDestroy {
         .pipe(takeUntil(this.destroy$))
         .subscribe({
           next: (response) => {
-            if (response.success && response.data) {
+            if (response?.success && Array.isArray(response.data)) {
               this.categories.set([ALL_CATEGORIES, ...response.data]);
             }
             resolve();
@@ -507,13 +563,14 @@ export class HomeComponent implements OnInit, OnDestroy {
       .pipe(takeUntil(this.destroy$))
       .subscribe({
         next: (response) => {
-          const normalizedProducts = (response.data || []).map(product => ({
+          const products = Array.isArray(response?.data) ? response.data : [];
+          const normalizedProducts = products.map(product => ({
             ...product,
-            image: this.normalizeProductImage(product.image)
+            image: normalizeProductImage(product.image)
           }));
 
           this.products.set(normalizedProducts);
-          this.totalCount.set(response.meta?.total || 0);
+          this.totalCount.set(Number(response?.meta?.total) || 0);
           // Initialize quantities for new products
           this.initializeProductQuantities(normalizedProducts);
         },
@@ -602,9 +659,77 @@ export class HomeComponent implements OnInit, OnDestroy {
     return page >= 1 && page <= this.totalPages();
   }
 
-  private scrollToProducts(): void {
-    document.querySelector('.products-grid')?.scrollIntoView({
-      behavior: 'smooth'
+  private addGuestCartItem(productId: number, quantity: number): void {
+    const currentItems = this.guestCart();
+    const existing = currentItems.find(item => item.productId === productId);
+    const maxQuantity = this.getProductMaxQuantity(productId);
+    const nextQuantity = Math.min(maxQuantity, (existing?.quantity || 0) + quantity);
+    if (existing && nextQuantity === existing.quantity) {
+      this.cartFeedback.set(`Stock máximo disponible: ${maxQuantity} unidades`);
+      return;
+    }
+    const nextItems = existing
+      ? currentItems.map(item => item.productId === productId
+          ? { ...item, quantity: nextQuantity }
+          : item)
+      : [...currentItems, { productId, quantity: nextQuantity }];
+    this.guestCart.set(nextItems);
+    this.persistGuestCart(nextItems);
+    this.cartFeedback.set('Producto añadido al carrito');
+  }
+
+  private readGuestCart(): GuestCartItem[] {
+    try {
+      const stored = this.storageService.getItem('ladara-guest-cart');
+      const parsed = stored ? JSON.parse(stored) : [];
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is GuestCartItem =>
+            Number.isInteger(item?.productId) && item.productId > 0 &&
+            Number.isInteger(item?.quantity) && item.quantity > 0
+          )
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private persistGuestCart(items: GuestCartItem[]): void {
+    const persisted = items.length
+      ? this.storageService.setItem('ladara-guest-cart', JSON.stringify(items))
+      : this.storageService.removeItem('ladara-guest-cart');
+
+    if (!persisted) {
+      this.cartFeedback.set('No se pudo guardar el carrito en este dispositivo');
+    }
+  }
+
+  private syncGuestCart(orderId: number): void {
+    const guestItems = [...this.guestCart()];
+    if (!guestItems.length) return;
+
+    forkJoin(guestItems.map(item =>
+      this.orderService.addItemToOrder(orderId, item.productId, item.quantity)
+    )).pipe(
+      map(responses => ({
+        success: responses.every(response => response.success),
+        message: responses.find(response => !response.success)?.message
+      })),
+      takeUntil(this.destroy$)
+    ).subscribe({
+      next: response => {
+        if (!response.success) {
+          this.cartFeedback.set(response.message || 'No se pudo sincronizar el carrito');
+          return;
+        }
+        this.guestCart.set([]);
+        this.persistGuestCart([]);
+        this.serverCartItemCount.update(count => count + guestItems.reduce((sum, item) => sum + item.quantity, 0));
+        this.cartFeedback.set('Tu carrito de invitado se sincronizó');
+      },
+      error: error => {
+        console.error('Unable to synchronize guest cart:', error);
+        this.cartFeedback.set('No se pudo sincronizar el carrito. Se conservaron tus productos.');
+      }
     });
   }
 }

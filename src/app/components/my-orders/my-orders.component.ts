@@ -4,20 +4,11 @@ import { Router } from '@angular/router';
 import { Subject, takeUntil, forkJoin, EMPTY, of } from 'rxjs';
 import { catchError } from 'rxjs/operators';
 import { OrderService } from '../../services/order.service';
+import { OrderStatus } from '../../models/order-status.enum';
+import { normalizeProductImage } from '../../utils/image-price.utils';
 
-// Constants
-const ERROR_DISPLAY_DURATION = 5000;
-const DEFAULT_PLACEHOLDER_IMAGE = '/vacuna.jpg';
-
-// Enums
-export enum OrderStatus {
-  CART = 'cart',
-  PENDING = 'pending',
-  PREPARING = 'preparing',
-  DELIVERY = 'delivery',
-  COMPLETED = 'completed',
-  CANCELLED = 'cancelled'
-}
+// Re-exported for backward compatibility with existing imports (e.g. specs)
+export { OrderStatus };
 
 // Interfaces
 export interface OrderProduct {
@@ -31,8 +22,11 @@ export interface OrderProduct {
 
 export interface OrderItem {
   id: number;
+  productId: number;
   quantity: number;
-  product: OrderProduct;
+  price?: number;
+  total?: number;
+  product?: OrderProduct;
 }
 
 export interface Order {
@@ -40,11 +34,13 @@ export interface Order {
   status: OrderStatus;
   createdAt: string;
   updatedAt: string;
-  items: OrderItem[];
+  items?: OrderItem[];
   total?: number;
+  paymentStatus?: 'unpaid' | 'paid';
 }
 
 interface OrderSummary {
+  pendingPaymentCount: number;
   preparingCount: number;
   completedCount: number;
   totalSpent: number;
@@ -66,6 +62,7 @@ interface ApiResponse<T> {
 export class MyOrdersComponent implements OnInit, OnDestroy {
   // Signals
   readonly orders = signal<Order[]>([]);
+  readonly expandedOrderIds = signal<Set<number>>(new Set());
   readonly isLoading = signal(true);
   readonly error = signal<string | null>(null);
   readonly isRepeatingOrder = signal(false);
@@ -75,8 +72,12 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
   private readonly destroy$ = new Subject<void>();
 
   // Computed properties
+  readonly pendingPaymentOrders = computed(() =>
+    this.orders().filter(order => this.isPaymentPending(order.status, order.paymentStatus))
+  );
+
   readonly preparingOrders = computed(() =>
-    this.getOrdersByStatus([OrderStatus.PREPARING, OrderStatus.PENDING, OrderStatus.DELIVERY])
+    this.getOrdersByStatus([OrderStatus.ORDER_PLACED, OrderStatus.PREPARING, OrderStatus.DELIVERY])
   );
 
   readonly completedOrders = computed(() =>
@@ -86,6 +87,7 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
   readonly orderSummary = computed((): OrderSummary => {
     const orders = this.orders();
     return {
+      pendingPaymentCount: this.pendingPaymentOrders().length,
       preparingCount: this.preparingOrders().length,
       completedCount: this.completedOrders().length,
       totalSpent: this.calculateTotalSpent(orders)
@@ -93,7 +95,7 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
   });
 
   readonly hasOrders = computed(() => this.orders().length > 0);
-  readonly isEmpty = computed(() => !this.hasOrders() && !this.isLoading());
+  readonly isEmpty = computed(() => !this.hasOrders() && !this.isLoading() && !this.error());
 
   constructor(
     private readonly router: Router,
@@ -118,7 +120,13 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
       .pipe(
         takeUntil(this.destroy$),
         catchError(error => {
-          this.handleError('Error al cargar las órdenes', error);
+          if (error?.status === 404) {
+            this.orders.set([]);
+            this.clearError();
+          } else {
+            this.handleError('Error al cargar las órdenes', error);
+          }
+          this.setLoadingState(false);
           return EMPTY;
         })
       )
@@ -145,10 +153,16 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
   }
 
   // Utility Methods
-  getStatusText(status: OrderStatus | string): string {
+  getStatusText(status: OrderStatus | string, paymentStatus?: string): string {
+    if (this.isPaymentPending(status, paymentStatus)) {
+      return 'Pendiente de pago';
+    }
+
     const statusTextMap: Record<OrderStatus, string> = {
       [OrderStatus.CART]: 'En Carrito',
+      [OrderStatus.ORDER_PLACED]: 'Pedido realizado',
       [OrderStatus.PENDING]: 'Pendiente',
+      [OrderStatus.PENDING_PAYMENT]: 'Pendiente de pago',
       [OrderStatus.PREPARING]: 'Preparando',
       [OrderStatus.DELIVERY]: 'En Entrega',
       [OrderStatus.COMPLETED]: 'Completado',
@@ -157,10 +171,16 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
     return statusTextMap[status as OrderStatus] || String(status);
   }
 
-  getStatusClass(status: OrderStatus | string): string {
+  getStatusClass(status: OrderStatus | string, paymentStatus?: string): string {
+    if (this.isPaymentPending(status, paymentStatus)) {
+      return 'status-pending';
+    }
+
     const statusClassMap: Record<OrderStatus, string> = {
       [OrderStatus.CART]: 'status-cart',
+      [OrderStatus.ORDER_PLACED]: 'status-preparing',
       [OrderStatus.PENDING]: 'status-pending',
+      [OrderStatus.PENDING_PAYMENT]: 'status-pending',
       [OrderStatus.PREPARING]: 'status-preparing',
       [OrderStatus.DELIVERY]: 'status-delivery',
       [OrderStatus.COMPLETED]: 'status-completed',
@@ -169,9 +189,35 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
     return statusClassMap[status as OrderStatus] || 'status-default';
   }
 
+  isPaymentPending(status: OrderStatus | string, paymentStatus?: string): boolean {
+    const normalizedStatus = String(status).trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (normalizedStatus === OrderStatus.ORDER_PLACED) {
+      return String(paymentStatus ?? 'unpaid').trim().toLowerCase() !== 'paid';
+    }
+    return ['pending', 'pending_payment', 'awaiting_payment', 'waiting_for_payment'].includes(normalizedStatus);
+  }
+
+  isOrderExpanded(orderId: number): boolean {
+    return this.expandedOrderIds().has(orderId);
+  }
+
+  toggleOrderDetails(orderId: number): void {
+    this.expandedOrderIds.update(expandedIds => {
+      const nextExpandedIds = new Set(expandedIds);
+      if (nextExpandedIds.has(orderId)) {
+        nextExpandedIds.delete(orderId);
+      } else {
+        nextExpandedIds.add(orderId);
+      }
+      return nextExpandedIds;
+    });
+  }
+
   calculateOrderTotal(order: Order): number {
-    return order.items.reduce((total, item) => {
-      const price = this.getEffectivePrice(item.product);
+    return (order.items ?? []).reduce((total, item) => {
+      const price = item.product
+        ? this.getEffectivePrice(item.product)
+        : Number(item.price ?? 0);
       return total + (price * item.quantity);
     }, 0);
   }
@@ -193,22 +239,7 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
   }
 
   getProductImage(product: OrderProduct): string {
-    const safeImage = product?.image?.trim();
-
-    if (!safeImage) {
-      return DEFAULT_PLACEHOLDER_IMAGE;
-    }
-
-    if (
-      safeImage.startsWith('http://') ||
-      safeImage.startsWith('https://') ||
-      safeImage.startsWith('/') ||
-      safeImage.startsWith('data:')
-    ) {
-      return safeImage;
-    }
-
-    return `/${safeImage.replace(/^\.?\//, '')}`;
+    return normalizeProductImage(product?.image);
   }
 
   // Navigation Methods
@@ -244,14 +275,16 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
   }
 
   private sortOrdersByDate(orders: Order[]): Order[] {
-    return orders.sort((a, b) =>
-      new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
+    return [...orders].sort((a, b) => {
+      const paymentPriority = Number(this.isPaymentPending(b.status, b.paymentStatus)) -
+        Number(this.isPaymentPending(a.status, a.paymentStatus));
+      return paymentPriority || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
   }
 
   private getOrdersByStatus(statuses: OrderStatus[]): Order[] {
     return this.orders()
-      .filter(order => statuses.includes(order.status))
+      .filter(order => statuses.includes(order.status) && !this.isPaymentPending(order.status, order.paymentStatus))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
 
@@ -271,7 +304,7 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
       throw new Error('No se pudo obtener el carrito actual');
     }
 
-    const addItemOperations = this.createAddItemOperations(order.items, orderId);
+    const addItemOperations = this.createAddItemOperations(order.items ?? [], orderId);
     await this.executeAddItemOperations(addItemOperations);
   }
 
@@ -299,11 +332,12 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
 
   private createAddItemOperations(items: OrderItem[], orderId: number) {
     return items.map(item =>
-      this.orderService.addItemToOrder(orderId, item.product.id, item.quantity)
+      this.orderService.addItemToOrder(orderId, item.productId ?? item.product?.id ?? 0, item.quantity)
         .pipe(
           catchError(error => {
-            console.error('Error adding item to order:', item.product.name, error);
-            return of({ success: false, data: null, message: `Error adding ${item.product.name}` });
+            const productName = item.product?.name || `producto #${item.productId}`;
+            console.error('Error adding item to order:', productName, error);
+            return of({ success: false, data: null, message: `Error adding ${productName}` });
           })
         )
     );
@@ -339,13 +373,6 @@ export class MyOrdersComponent implements OnInit, OnDestroy {
   private handleError(message: string, error?: any): void {
     console.error(message, error);
     this.error.set(message);
-
-    // Auto-clear error after duration
-    setTimeout(() => {
-      if (this.error() === message) {
-        this.clearError();
-      }
-    }, ERROR_DISPLAY_DURATION);
   }
 
   private navigateToCart(): void {

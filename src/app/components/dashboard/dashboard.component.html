@@ -1,9 +1,9 @@
 <div class="home-container">
   <header class="sticky-header">
-    <div class="logo" (click)="goHome()" tabindex="0" (keydown.enter)="goHome()" role="button">
-      <img src="assets/images/logo.png" alt="Ladara Logo" class="logo-image">
-      <h1>Ladara</h1>
-    </div>
+    <button class="logo logo-button" type="button" (click)="goHome()" aria-label="Ir al inicio">
+      <img src="assets/images/logo.png" alt="" class="logo-image">
+      <span>Ladara</span>
+    </button>
 
     <div class="header-actions">
       <button class="btn btn-secondary" *ngIf="!isLoggedIn()" type="button" (click)="login()">
@@ -28,7 +28,451 @@
     </div>
   </header>
 
-  <div class="dashboard-content">
-    <h2 class="dashboard-title">DASHBOARD</h2>
-  </div>
+  <main class="dashboard-content" aria-labelledby="dashboard-title">
+    <header class="dashboard-heading">
+      <div>
+        <h1 class="dashboard-title" id="dashboard-title">Panel de control</h1>
+        <p>Resumen de ventas y actividad de pedidos</p>
+      </div>
+      <button class="btn btn-secondary dashboard-refresh" type="button" (click)="loadSummary(); loadDashboardOrders(); loadAnalytics()"
+        [disabled]="isLoading || isLoadingDashboardOrders || isLoadingAnalytics" [attr.aria-busy]="isLoading || isLoadingDashboardOrders || isLoadingAnalytics">
+        <span class="loading-spinner" *ngIf="isLoading || isLoadingDashboardOrders || isLoadingAnalytics" aria-hidden="true"></span>
+        {{ isLoading || isLoadingDashboardOrders || isLoadingAnalytics ? 'Actualizando…' : 'Actualizar datos' }}
+      </button>
+    </header>
+
+    <form class="analytics-range" (submit)="$event.preventDefault(); loadAnalytics()" aria-label="Periodo de métricas">
+      <label>
+        Desde
+        <input type="date" [value]="analyticsFrom" (change)="setAnalyticsDate('from', $event)" required>
+      </label>
+      <label>
+        Hasta
+        <input type="date" [value]="analyticsTo" (change)="setAnalyticsDate('to', $event)" required>
+      </label>
+      <button class="btn btn-secondary" type="submit" [disabled]="isLoadingAnalytics" [attr.aria-busy]="isLoadingAnalytics">
+        <span class="loading-spinner" *ngIf="isLoadingAnalytics" aria-hidden="true"></span>
+        Consultar periodo
+      </button>
+    </form>
+
+    <div class="loading-status" *ngIf="isLoadingAnalytics" role="status" aria-live="polite" aria-busy="true">
+      <span class="loading-spinner" aria-hidden="true"></span>
+      {{ analytics ? 'Actualizando métricas; los datos anteriores siguen disponibles.' : 'Cargando métricas del periodo…' }}
+    </div>
+    <section class="dashboard-error" *ngIf="analyticsError && !isLoadingAnalytics" role="alert" aria-labelledby="analytics-error-title">
+      <h2 id="analytics-error-title">No pudimos cargar las métricas</h2>
+      <p>{{ analyticsError }}</p>
+      <button class="btn btn-secondary" type="button" (click)="loadAnalytics()">Reintentar</button>
+    </section>
+
+    <div class="loading-status" *ngIf="isLoading && !summary" role="status" aria-live="polite" aria-busy="true">
+      <span class="loading-spinner" aria-hidden="true"></span>
+      Cargando indicadores de pedidos…
+    </div>
+
+    <section class="dashboard-error" *ngIf="error && !isLoading" role="alert" aria-labelledby="dashboard-error-title">
+      <h2 id="dashboard-error-title">No pudimos cargar los indicadores</h2>
+      <p>{{ error }}</p>
+      <button class="btn btn-secondary" type="button" (click)="loadSummary()">Reintentar</button>
+    </section>
+
+    <section class="metrics-grid" *ngIf="summary" aria-label="Indicadores principales" aria-live="polite">
+      <article class="metric-card" *ngIf="analytics">
+        <h2>Ventas confirmadas</h2>
+        <p class="metric-value">{{ analytics.sales.confirmedRevenue | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</p>
+        <p class="metric-caption">{{ analytics.sales.paidOrderCount | number }} pedidos pagados · {{ analytics.period.from }} a {{ analytics.period.to }}</p>
+      </article>
+      <button class="metric-card metric-card-action" type="button" (click)="openPendingOrders()"
+        aria-haspopup="dialog" [attr.aria-label]="'Ver pedidos por gestionar: ' + (summary.orderPlacedCount | number)">
+        <span class="metric-label">Pedidos por gestionar</span>
+        <span class="metric-value">{{ summary.orderPlacedCount | number }}</span>
+        <span class="metric-caption">Pedidos realizados pendientes de gestión</span>
+      </button>
+      <button class="metric-card metric-card-action" type="button" (click)="openCompletedOrders()"
+        aria-haspopup="dialog" [attr.aria-label]="'Ver pedidos completados en los últimos 30 días: ' + (summary.completedLast30DaysCount | number)">
+        <span class="metric-label">Pedidos completados · 30 días</span>
+        <span class="metric-value">{{ summary.completedLast30DaysCount | number }}</span>
+        <span class="metric-caption">Ver el listado de pedidos completados</span>
+      </button>
+    </section>
+
+    <section class="dashboard-error dashboard-orders-error" *ngIf="dashboardOrdersError && !isLoadingDashboardOrders"
+      role="alert" aria-labelledby="dashboard-orders-error-title">
+      <div>
+        <h2 id="dashboard-orders-error-title">No pudimos cargar ventas ni pedidos recientes</h2>
+        <p>{{ dashboardOrdersError }}</p>
+      </div>
+      <button class="btn btn-secondary" type="button" (click)="loadDashboardOrders()">Reintentar</button>
+    </section>
+
+    <div class="dashboard-panels">
+      <section class="dashboard-panel revenue-panel" aria-labelledby="revenue-title">
+        <header class="panel-heading">
+          <div>
+            <h2 id="revenue-title">Ingresos confirmados</h2>
+            <p>{{ analytics?.period?.from || analyticsFrom }} a {{ analytics?.period?.to || analyticsTo }}</p>
+          </div>
+          <strong class="panel-total" *ngIf="analytics && !isLoadingAnalytics">{{ analytics.sales.confirmedRevenue | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</strong>
+        </header>
+        <div class="chart-loading" *ngIf="!analytics && isLoadingAnalytics" role="status" aria-live="polite">
+          <span class="loading-spinner" aria-hidden="true"></span> Cargando ingresos…
+        </div>
+        <ng-container *ngIf="analytics">
+          <div class="revenue-chart-scroll" tabindex="0" aria-label="Gráfico de ingresos diarios; desplázate horizontalmente para explorar todos los días">
+            <div class="revenue-chart" role="img" [attr.aria-label]="getRevenueChartDescription()">
+              <div class="chart-column" *ngFor="let day of revenueDays; trackBy: trackByRevenueDate">
+                <span class="chart-bar" [style.height.%]="day.height" aria-hidden="true"></span>
+                <span class="chart-label" [title]="day.date">{{ day.label }} {{ day.date.slice(8) }}</span>
+              </div>
+            </div>
+          </div>
+          <p class="chart-empty" *ngIf="analytics.sales.confirmedRevenue === 0">No hay pagos confirmados en este periodo.</p>
+        </ng-container>
+      </section>
+
+      <section class="dashboard-panel recent-orders-panel" aria-labelledby="recent-orders-title">
+        <header class="panel-heading">
+          <div>
+            <h2 id="recent-orders-title">Pedidos recientes</h2>
+            <p>Actividad más reciente registrada</p>
+          </div>
+          <button class="panel-link" type="button" (click)="openPendingOrders()" aria-haspopup="dialog">Ver pedidos por gestionar</button>
+        </header>
+        <div class="table-scroll" *ngIf="recentDashboardOrders.length; else recentOrdersState">
+          <table class="recent-orders-table">
+            <thead>
+              <tr>
+                <th scope="col">Pedido</th>
+                <th scope="col">Cliente</th>
+                <th scope="col">Fecha</th>
+                <th scope="col">Estado</th>
+                <th scope="col" class="amount-column">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr *ngFor="let order of recentDashboardOrders; trackBy: trackByPendingOrderId">
+                <th scope="row">#{{ order.id }}</th>
+                <td>{{ getCustomerName(order) }}</td>
+                <td>{{ formatOrderDate(order.createdAt) }}</td>
+                <td><span class="order-status" [ngClass]="getOrderStatusClass(order.status)">{{ getOrderStatusLabel(order.status) }}</span></td>
+                <td class="amount-column">{{ getOrderAmount(order) | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <ng-template #recentOrdersState>
+          <div class="panel-state" *ngIf="isLoadingDashboardOrders" role="status" aria-live="polite" aria-busy="true">Cargando pedidos recientes…</div>
+          <div class="panel-state" *ngIf="!isLoadingDashboardOrders && !dashboardOrdersError">Aún no hay pedidos recientes para mostrar.</div>
+          <div class="panel-state" *ngIf="dashboardOrdersError">Los pedidos recientes no están disponibles.</div>
+        </ng-template>
+      </section>
+
+      <section class="analytics-section" aria-labelledby="analytics-title" *ngIf="analytics">
+        <header class="panel-heading">
+          <div>
+            <h2 id="analytics-title">Rendimiento de la tienda</h2>
+            <p>Datos confirmados para el periodo seleccionado · zona {{ analytics.period.timezone }}</p>
+          </div>
+        </header>
+        <div class="analytics-grid">
+          <article class="analytics-card">
+            <h3>Ventas por categoría</h3>
+            <ul class="analytics-list" *ngIf="analytics.categorySales.length; else noCategorySales">
+              <li *ngFor="let category of analytics.categorySales; trackBy: trackByCategoryId">
+                <span>{{ category.categoryName }} · {{ category.unitsSold }} unidades · {{ category.sharePercent | number:'1.0-2' }}%</span>
+                <strong>{{ category.revenue | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</strong>
+              </li>
+            </ul>
+            <ng-template #noCategorySales><p>No hay ventas por categoría en este periodo.</p></ng-template>
+          </article>
+          <article class="analytics-card">
+            <h3>Meta mensual</h3>
+            <p *ngIf="analytics.monthlyTarget.amount !== null; else noMonthlyTarget">
+              {{ analytics.monthlyTarget.achievedAmount | currency:'UYU':'symbol':'1.0-2':'es-UY' }} de
+              {{ analytics.monthlyTarget.amount | currency:'UYU':'symbol':'1.0-2':'es-UY' }}
+              · {{ analytics.monthlyTarget.completionPercent | number:'1.0-2' }}%
+            </p>
+            <ng-template #noMonthlyTarget><p>Meta no configurada.</p></ng-template>
+          </article>
+          <article class="analytics-card">
+            <h3>Clientes activos por país</h3>
+            <ul class="analytics-list" *ngIf="analytics.activeUsersByCountry.length; else noActiveUsers">
+              <li *ngFor="let country of analytics.activeUsersByCountry; trackBy: trackByCountry">
+                <span>{{ country.country || 'País no disponible' }} · {{ country.sharePercent | number:'1.0-2' }}%</span>
+                <strong>{{ country.userCount | number }}</strong>
+              </li>
+            </ul>
+            <ng-template #noActiveUsers><p>No hay clientes activos en este periodo.</p></ng-template>
+          </article>
+          <article class="analytics-card">
+            <h3>Actividad de la tienda</h3>
+            <ul class="analytics-list" *ngIf="analytics.recentActivity.length; else noRecentActivity">
+              <li *ngFor="let activity of analytics.recentActivity; trackBy: trackByActivityId">
+                <span>{{ activity.description }} · {{ formatOrderDate(activity.createdAt) }}</span>
+                <strong>{{ activity.actorName || 'Sistema o cliente' }}</strong>
+              </li>
+            </ul>
+            <ng-template #noRecentActivity><p>No hay actividad registrada en este periodo.</p></ng-template>
+          </article>
+        </div>
+        <p class="analytics-note">Visitantes únicos, conversión y fuentes de tráfico no están disponibles en esta versión y no se estiman.</p>
+      </section>
+
+      <details class="dashboard-panel settings-panel" *ngIf="analyticsService" (toggle)="onSettingsToggle($event)">
+        <summary class="settings-summary">
+          <span>
+            <strong id="settings-title">Configuración del dashboard</strong>
+            <span>Los cambios afectan las consultas futuras; los rangos existentes no se reinterpretan.</span>
+          </span>
+        </summary>
+        <div class="loading-status settings-loading" *ngIf="isLoadingSettings" role="status" aria-live="polite" aria-busy="true">
+          <span class="loading-spinner" aria-hidden="true"></span>
+          Cargando configuración…
+        </div>
+        <button class="panel-link settings-retry" type="button" *ngIf="settingsError && !isLoadingSettings"
+          (click)="loadBusinessSettings()">Volver a consultar configuración</button>
+        <div class="settings-fields" [attr.aria-busy]="isLoadingSettings || isSavingSettings">
+          <form (submit)="$event.preventDefault(); saveMonthlyTarget()">
+            <label for="monthly-target">Meta mensual (UYU)</label>
+            <input id="monthly-target" class="setting-control" type="number" min="0" step="0.01"
+              [value]="monthlyTargetInput" (input)="monthlyTargetInput = $any($event.target).value" required>
+            <button class="btn btn-secondary" type="submit" [disabled]="isSavingSettings || isLoadingSettings" [attr.aria-busy]="savingSetting === 'target'">
+              <span class="loading-spinner" *ngIf="savingSetting === 'target'" aria-hidden="true"></span>
+              {{ savingSetting === 'target' ? 'Guardando…' : 'Guardar meta' }}
+            </button>
+          </form>
+          <form (submit)="$event.preventDefault(); saveTimezone()">
+            <label for="dashboard-timezone">Zona horaria (IANA)</label>
+            <input id="dashboard-timezone" class="setting-control" type="text" [value]="timezoneInput"
+              (input)="timezoneInput = $any($event.target).value" required autocomplete="off">
+            <button class="btn btn-secondary" type="submit" [disabled]="isSavingSettings || isLoadingSettings" [attr.aria-busy]="savingSetting === 'timezone'">
+              <span class="loading-spinner" *ngIf="savingSetting === 'timezone'" aria-hidden="true"></span>
+              {{ savingSetting === 'timezone' ? 'Guardando…' : 'Guardar zona horaria' }}
+            </button>
+          </form>
+        </div>
+        <p class="settings-feedback settings-error" *ngIf="settingsError" role="alert">{{ settingsError }}</p>
+        <p class="settings-feedback settings-success" *ngIf="settingsMessage" role="status">{{ settingsMessage }}</p>
+      </details>
+    </div>
+  </main>
+
+  <dialog #pendingOrdersDialog class="pending-orders-dialog" aria-labelledby="pending-orders-title"
+    (click)="onPendingOrdersBackdropClick($event)">
+    <header class="pending-orders-header">
+      <div>
+        <h2 id="pending-orders-title">{{ selectedPendingOrder ? 'Pedido #' + selectedPendingOrder.id : (isViewingCompletedOrders ? 'Pedidos completados' : 'Pedidos realizados') }}</h2>
+        <p *ngIf="!selectedPendingOrder">{{ displayedOrders.length }} {{ displayedOrders.length === 1 ? 'pedido' : 'pedidos' }} {{ isViewingCompletedOrders ? 'completados' : 'por gestionar' }}</p>
+        <p *ngIf="selectedPendingOrder">Información de contacto, artículos y estado</p>
+      </div>
+      <button class="dialog-close" type="button" (click)="closePendingOrders()" aria-label="Cerrar pedidos">
+        <span aria-hidden="true">&times;</span>
+      </button>
+    </header>
+
+    <div class="pending-orders-body">
+      <div class="dashboard-loading" *ngIf="isLoadingPendingOrders" role="status" aria-live="polite" aria-busy="true">
+        <span class="loading-spinner" aria-hidden="true"></span>
+        {{ isViewingCompletedOrders ? 'Cargando pedidos completados...' : 'Cargando pedidos pendientes...' }}
+      </div>
+
+      <section class="dashboard-error" *ngIf="pendingOrdersError && !isLoadingPendingOrders" role="alert">
+        <h3>No pudimos cargar los pedidos</h3>
+        <p>{{ pendingOrdersError }}</p>
+        <button class="btn btn-secondary" type="button" (click)="retryPendingOrders()">Reintentar</button>
+      </section>
+
+      <ng-container *ngIf="!isLoadingPendingOrders && !pendingOrdersError">
+        <section class="order-detail" *ngIf="selectedPendingOrder as order; else pendingOrdersList" aria-labelledby="order-contact-title">
+          <button class="btn btn-ghost detail-back" type="button" (click)="backToPendingOrders()">
+            {{ isViewingCompletedOrders ? 'Volver a pedidos completados' : 'Volver a pedidos pendientes' }}
+          </button>
+
+          <div class="order-detail-summary">
+            <div>
+              <span class="detail-label">Fecha del pedido</span>
+              <strong>{{ formatOrderDate(order.createdAt) }}</strong>
+            </div>
+            <div>
+              <span class="detail-label">Total</span>
+              <strong>{{ order.total | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</strong>
+            </div>
+            <div>
+              <span class="detail-label">Estado del pedido</span>
+              <strong>{{ getWorkflowStatusLabel(order.status) }}</strong>
+            </div>
+          </div>
+
+          <section class="order-detail-section">
+            <h3 id="order-contact-title">Información de contacto</h3>
+            <dl class="order-contact-grid">
+              <div>
+                <dt>Nombre</dt>
+                <dd>{{ getCustomerName(order) }}</dd>
+              </div>
+              <div>
+                <dt>Empresa</dt>
+                <dd>{{ order.billingAddress?.company || 'No registrada' }}</dd>
+              </div>
+              <div>
+                <dt>Teléfono</dt>
+                <dd>
+                  <a *ngIf="order.billingAddress?.phone as phone" [href]="'tel:' + phone">{{ phone }}</a>
+                  <span *ngIf="!order.billingAddress?.phone">No registrado</span>
+                </dd>
+              </div>
+              <div>
+                <dt>Dirección</dt>
+                <dd>{{ getBillingAddress(order) }}</dd>
+              </div>
+              <div>
+                <dt>Método de pago</dt>
+                <dd>{{ getPaymentMethodLabel(order.paymentMethod) }}</dd>
+              </div>
+            </dl>
+          </section>
+
+          <section class="order-detail-section" aria-labelledby="order-items-title">
+            <h3 id="order-items-title">Artículos del pedido</h3>
+            <div class="order-items-table-wrap" *ngIf="order.items?.length; else noOrderItems">
+              <table class="order-items-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Producto</th>
+                    <th scope="col">Cantidad</th>
+                    <th scope="col" class="amount-column">Precio unitario</th>
+                    <th scope="col" class="amount-column">Subtotal</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr *ngFor="let item of order.items">
+                    <th scope="row">{{ item.product?.name || 'Producto #' + item.productId }}</th>
+                    <td>{{ item.quantity }}</td>
+                    <td class="amount-column">{{ item.price | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</td>
+                    <td class="amount-column">{{ getOrderItemTotal(item) | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <ng-template #noOrderItems>
+              <p class="order-items-empty">Este pedido no tiene artículos registrados.</p>
+            </ng-template>
+          </section>
+
+          <section class="order-detail-section fulfillment-section" aria-labelledby="fulfillment-title">
+            <div>
+              <h3 id="fulfillment-title">Pago, facturación y entrega</h3>
+              <p class="fulfillment-help" id="fulfillment-help">
+                El pedido se completa automáticamente cuando el pago, la factura y la entrega están registrados.
+              </p>
+            </div>
+
+            <div class="fulfillment-fields" *ngIf="fulfillmentForm as form">
+              <fieldset class="fulfillment-group">
+                <legend>Pago</legend>
+                <label for="payment-status">Estado del pago</label>
+                <select id="payment-status" class="fulfillment-control" [value]="form.paymentStatus"
+                  (change)="setPaymentStatus($event)" [disabled]="isUpdatingFulfillment"
+                  aria-describedby="fulfillment-help">
+                  <option value="unpaid">Pendiente</option>
+                  <option value="paid">Pagado</option>
+                </select>
+                <label for="payment-reference">Referencia del pago</label>
+                <input id="payment-reference" class="fulfillment-control" type="text" maxlength="255"
+                  [value]="form.paymentReference" (input)="setPaymentReference($event)"
+                  placeholder="Número de transferencia (opcional)" [disabled]="isUpdatingFulfillment">
+              </fieldset>
+
+              <fieldset class="fulfillment-group">
+                <legend>Factura</legend>
+                <label class="fulfillment-checkbox" for="invoice-issued">
+                  <input id="invoice-issued" type="checkbox" [checked]="form.invoiceIssued"
+                    (change)="setInvoiceIssued($event)" [disabled]="isUpdatingFulfillment">
+                  Factura emitida
+                </label>
+                <label for="invoice-identifier">Identificador de factura</label>
+                <input id="invoice-identifier" class="fulfillment-control" type="text" maxlength="100"
+                  [value]="form.invoiceIdentifier" (input)="setInvoiceIdentifier($event)"
+                  placeholder="Número de factura" [disabled]="isUpdatingFulfillment">
+              </fieldset>
+
+              <fieldset class="fulfillment-group">
+                <legend>Entrega</legend>
+                <label class="fulfillment-checkbox" for="is-delivered">
+                  <input id="is-delivered" type="checkbox" [checked]="form.isDelivered"
+                    (change)="setDelivered($event)" [disabled]="isUpdatingFulfillment">
+                  Pedido entregado
+                </label>
+                <label for="delivery-document">Documento de entrega</label>
+                <input id="delivery-document" class="fulfillment-control" type="text" maxlength="255"
+                  [value]="form.deliveryDocumentIdentifier" (input)="setDeliveryDocumentIdentifier($event)"
+                  placeholder="Identificador (opcional)" [disabled]="isUpdatingFulfillment">
+              </fieldset>
+            </div>
+
+            <dl class="fulfillment-timestamps">
+              <div><dt>Pago registrado</dt><dd>{{ order.paidAt ? formatOrderDate(order.paidAt) : 'Sin registrar' }}</dd></div>
+              <div><dt>Factura emitida</dt><dd>{{ order.invoiceIssuedAt ? formatOrderDate(order.invoiceIssuedAt) : 'Sin registrar' }}</dd></div>
+              <div><dt>Entrega registrada</dt><dd>{{ order.deliveredAt ? formatOrderDate(order.deliveredAt) : 'Sin registrar' }}</dd></div>
+              <div><dt>Pedido completado</dt><dd>{{ order.completedAt ? formatOrderDate(order.completedAt) : 'Aún no completado' }}</dd></div>
+            </dl>
+
+            <button class="btn btn-primary fulfillment-save" type="button" (click)="saveOrderFulfillment()"
+              [disabled]="!hasFulfillmentChanges || isUpdatingFulfillment" [attr.aria-busy]="isUpdatingFulfillment">
+              {{ isUpdatingFulfillment ? 'Guardando…' : 'Guardar cambios' }}
+            </button>
+          </section>
+
+          <div class="dashboard-loading status-feedback" *ngIf="isUpdatingFulfillment" role="status" aria-live="polite" aria-busy="true">
+            Guardando cambios del pedido...
+          </div>
+          <p class="order-status-error" *ngIf="fulfillmentError" role="alert">{{ fulfillmentError }}</p>
+          <p class="order-status-success" *ngIf="fulfillmentMessage" role="status" aria-live="polite">{{ fulfillmentMessage }}</p>
+        </section>
+
+        <ng-template #pendingOrdersList>
+          <div class="pending-orders-total" *ngIf="displayedOrders.length">
+            <span>{{ isViewingCompletedOrders ? 'Importe total de pedidos completados' : 'Importe total de pedidos por gestionar' }}</span>
+            <strong>{{ displayedOrdersTotal | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</strong>
+          </div>
+
+          <div class="pending-orders-table-wrap" *ngIf="displayedOrders.length; else noPendingOrders">
+            <table class="pending-orders-table">
+              <thead>
+                <tr>
+                  <th scope="col">Pedido</th>
+                  <th scope="col">Nombre y apellido</th>
+                  <th scope="col">Empresa</th>
+                  <th scope="col">Teléfono</th>
+                  <th scope="col">Fecha</th>
+                  <th scope="col" class="amount-column">Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr *ngFor="let order of displayedOrders; trackBy: trackByPendingOrderId">
+                  <th scope="row">
+                    <button class="order-number-link" type="button" (click)="openPendingOrderDetail(order)"
+                      [attr.aria-label]="'Ver detalles del pedido ' + order.id">#{{ order.id }}</button>
+                  </th>
+                  <td>{{ getCustomerName(order) }}</td>
+                  <td>{{ order.billingAddress?.company || '—' }}</td>
+                  <td>{{ order.billingAddress?.phone || 'No registrado' }}</td>
+                  <td>{{ formatOrderDate(order.createdAt) }}</td>
+                  <td class="amount-column">{{ order.total | currency:'UYU':'symbol':'1.0-2':'es-UY' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <ng-template #noPendingOrders>
+            <section class="pending-orders-empty" aria-live="polite">
+              <h3>{{ isViewingCompletedOrders ? 'No hay pedidos completados' : 'No hay pedidos por gestionar' }}</h3>
+              <p>{{ isViewingCompletedOrders ? 'Los pedidos completados aparecerán aquí.' : 'Los nuevos pedidos realizados aparecerán aquí.' }}</p>
+            </section>
+          </ng-template>
+        </ng-template>
+      </ng-container>
+    </div>
+  </dialog>
 </div>

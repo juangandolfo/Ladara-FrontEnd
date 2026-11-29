@@ -1,30 +1,25 @@
 import { Component, computed, OnInit, signal, OnDestroy } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { HttpErrorResponse } from '@angular/common/http';
 import { Router } from '@angular/router';
-import { Subject, takeUntil, forkJoin, EMPTY, of } from 'rxjs';
-import { catchError } from 'rxjs/operators';
+import { BehaviorSubject, Subject, takeUntil, EMPTY, of } from 'rxjs';
+import { catchError, concatMap, filter, finalize, map, take } from 'rxjs/operators';
 import { OrderService } from '../../services/order.service';
 import { AuthService } from '../../services/auth.service';
+import { DialogService } from '../../services/dialog.service';
+import { ProductService } from '../../services/product.service';
+import { Product } from '../../services/models/product.models';
+import { CartItem } from '../../models/cart-item.model';
+import { APP_CONFIG, isValidCouponCode } from '../../config/app.config';
+import { CartCalculationService } from '../../services/cart-calculation.service';
+import { normalizeProductImage, parseOptionalPrice, parsePrice } from '../../utils/image-price.utils';
 
 // Constants
-const TAX_RATE = 0.08;
+const TAX_RATE = APP_CONFIG.TAX_RATE;
 const MIN_QUANTITY = 1;
-const DEFAULT_PRODUCT_IMAGE = '/vacuna.jpg';
+const CART_REFRESH_INTERVAL = 5000;
 
 // Interfaces
-export interface CartItem {
-  id: number;
-  name: string;
-  price: number;
-  discountedPrice?: number;
-  quantity: number;
-  category: string;
-  image?: string;
-  description?: string;
-  itemId?: number; // Backend item ID for API calls
-  productId?: number; // Product ID for backend
-}
-
 interface CartSummary {
   subtotal: number;
   totalItems: number;
@@ -32,6 +27,7 @@ interface CartSummary {
   couponCode: string;
   discount: number;
   tax: number;
+  envio: number;
   total: number;
 }
 
@@ -39,6 +35,12 @@ interface ApiResponse<T> {
   success: boolean;
   data: T;
   message?: string;
+}
+
+interface QuantityUpdate {
+  itemId: number;
+  cartItemId: number;
+  quantity: number;
 }
 
 @Component({
@@ -55,25 +57,52 @@ export class CartComponent implements OnInit, OnDestroy {
   readonly error = signal<string | null>(null);
   readonly isLoggedIn = signal<boolean>(true); 
   readonly activeCoupon = signal('');
+  readonly couponError = signal('');
+  readonly backendCouponDiscount = signal<number | null>(null);
+  readonly removingItemId = signal<number | null>(null);
+  readonly recommendedProducts = signal<Product[]>([]);
+  readonly envio = signal(0);
+  readonly authoritativeTotal = signal<number | null>(null);
 
   // Private properties
   private orderId: number | null = null;
   private readonly destroy$ = new Subject<void>();
+  private readonly quantityQueues = new Map<number, Subject<QuantityUpdate>>();
+  private readonly pendingQuantities = new Map<number, number>();
+  private readonly quantityUpdatesInFlight = new BehaviorSubject(0);
+  private quantityUpdateFailed = false;
+  private destroyed = false;
+  private refreshIntervalId: ReturnType<typeof setInterval> | null = null;
 
   // Computed properties
   readonly cartSummary = computed((): CartSummary => {
     const items = this.cartItems();
 
-    const subtotal = this.calculateSubtotal(items);
+    const itemTotals = items.map(item => (item.discountedPrice ?? item.price) * item.quantity);
     const totalItems = this.calculateTotalItems(items);
     const totalSavings = this.calculateTotalSavings(items);
     const couponCode = this.activeCoupon();
-    const discount = this.validateCouponCode(couponCode) ? subtotal * 0.1 : 0;
-    const taxableAmount = Math.max(0, subtotal - discount);
-    const tax = taxableAmount * TAX_RATE;
-    const total = taxableAmount + tax;
 
-    return { subtotal, totalItems, totalSavings, couponCode, discount, tax, total };
+    const result = this.cartCalculationService.calculate({
+      itemTotals,
+      taxRate: TAX_RATE,
+      couponRate: APP_CONFIG.COUPON_DISCOUNT_RATE,
+      isCouponValid: this.validateCouponCode(couponCode),
+      discountOverride: this.backendCouponDiscount(),
+      shipping: this.envio(),
+      authoritativeTotal: this.authoritativeTotal()
+    });
+
+    return {
+      subtotal: result.subtotal,
+      totalItems,
+      totalSavings,
+      couponCode,
+      discount: result.discount,
+      tax: result.tax,
+      envio: result.shipping,
+      total: result.total
+    };
   });
 
   readonly subtotal = computed(() => this.cartSummary().subtotal);
@@ -81,6 +110,7 @@ export class CartComponent implements OnInit, OnDestroy {
   readonly totalSavings = computed(() => this.cartSummary().totalSavings);
   readonly couponDiscount = computed(() => this.cartSummary().discount);
   readonly tax = computed(() => this.cartSummary().tax);
+  readonly deliveryCost = computed(() => this.cartSummary().envio);
   readonly total = computed(() => this.cartSummary().total);
 
   readonly isEmpty = computed(() => this.cartItems().length === 0);
@@ -89,17 +119,34 @@ export class CartComponent implements OnInit, OnDestroy {
   constructor(
     private readonly router: Router,
     private readonly orderService: OrderService,
-    private readonly authService: AuthService
+    private readonly authService: AuthService,
+    private readonly dialogService: DialogService,
+    private readonly productService?: ProductService,
+    private readonly cartCalculationService: CartCalculationService = new CartCalculationService()
   ) {}
 
    async ngOnInit(): Promise<void> {
-    this.loadCurrentOrder();
-    // Initialize login state and listen for changes
     this.updateLoginState();
     this.setupAuthStateListener();
+
+    if (this.isLoggedIn()) {
+      this.loadCurrentOrder();
+    } else {
+      this.error.set('Tu sesión ha expirado. Inicia sesión para cargar el carrito.');
+    }
+
+    this.refreshIntervalId = setInterval(() => {
+      if (this.isLoggedIn() && !document.hidden && !this.isLoading()) {
+        this.loadCurrentOrder(false);
+      }
+    }, CART_REFRESH_INTERVAL);
   } 
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    if (this.refreshIntervalId) {
+      clearInterval(this.refreshIntervalId);
+    }
     this.destroy$.next();
     this.destroy$.complete();
   }
@@ -107,17 +154,21 @@ export class CartComponent implements OnInit, OnDestroy {
   // Public Methods
   updateQuantity(itemId: number, newQuantity: number): void {
     const item = this.findCartItem(itemId);
-    if (!item?.productId) {
-      this.handleError('Product ID not found for update');
+    if (!item?.itemId) {
+      this.handleError('Item ID not found for update');
       return;
     }
 
-    if (newQuantity < 0) {
-      this.decrementQuantity(item);
+    const currentQuantity = this.pendingQuantities.get(item.itemId) ?? item.quantity;
+    const requestedQuantity = Math.max(0, currentQuantity + newQuantity);
+    const stockLimit = item.stock;
+    if (stockLimit != null && requestedQuantity > stockLimit) {
+      this.handleError(`El stock disponible para ${item.name} es de ${stockLimit} unidades`);
+      if (currentQuantity >= stockLimit) return;
+      this.queueQuantityUpdate(item, stockLimit);
       return;
     }
-
-    this.performQuantityUpdate(item, newQuantity);
+    this.queueQuantityUpdate(item, requestedQuantity);
   }
 
   removeItem(itemId: number): void {
@@ -127,60 +178,103 @@ export class CartComponent implements OnInit, OnDestroy {
       return;
     }
 
-    this.orderService.deleteItemFromOrder(item.itemId)
-      .pipe(
-        takeUntil(this.destroy$),
-        catchError(error => {
-          this.handleError('Error removing item', error);
-          return EMPTY;
-        })
-      )
-      .subscribe({
-        next: (response) => {
-          if (response.success) {
-            this.cartItems.update(items => items.filter(i => i.id !== itemId));
-          } else {
-            this.handleError(`Failed to remove item: ${response.message}`);
-          }
-        }
-      });
+    this.removingItemId.set(itemId);
+    setTimeout(() => {
+      this.queueQuantityUpdate(item, 0);
+      this.removingItemId.set(null);
+    }, 250);
   }
 
   clearCart(): void {
     const items = this.cartItems();
     if (items.length === 0) return;
 
-    const deleteOperations = this.createBulkDeleteOperations(items);
-    this.performBulkDelete(deleteOperations);
+    this.orderService.clearCurrentCart()
+      .pipe(takeUntil(this.destroy$))
+      .subscribe({
+        next: () => {
+          this.cartItems.set([]);
+          this.loadRecommendations();
+        },
+        error: error => {
+          this.handleError('Error clearing cart', error);
+          this.cartItems.set([]);
+          this.loadRecommendations();
+        }
+      });
   }
 
   onCouponClick(): void {
-    const code = prompt('Ingresa tu código de cupón:');
-    if (code) {
-      this.activeCoupon.set(code.trim());
+    this.dialogService.prompt(
+      'Ingresa tu código de cupón:',
+      'Cupón de descuento'
+    ).then(code => {
+      if (code) this.applyCouponCode(code.trim());
+    });
+  }
+
+  applyCouponCode(code: string): void {
+    this.couponError.set('');
+    this.backendCouponDiscount.set(null);
+    const validator = (this.orderService as OrderService & {
+      validateCoupon?: (coupon: string) => any
+    }).validateCoupon;
+
+    if (!validator) {
+      if (this.validateCouponCode(code)) {
+        this.activeCoupon.set(code);
+      } else {
+        this.couponError.set('El código de cupón no es válido');
+      }
+      return;
     }
+
+    validator.call(this.orderService, code).pipe(takeUntil(this.destroy$)).subscribe({
+      next: (response: any) => {
+        const data = response?.data;
+        if (!response?.success || data?.valid === false) {
+          this.couponError.set(response?.message || data?.message || 'El código de cupón no es válido');
+          this.activeCoupon.set('');
+          return;
+        }
+        const discount = parseOptionalPrice(data?.discountAmount ?? data?.discount);
+        if (discount == null || discount <= 0) {
+          this.couponError.set('El servidor devolvió un descuento inválido');
+          return;
+        }
+        this.activeCoupon.set(data.code || code);
+        this.backendCouponDiscount.set(Math.min(this.subtotal(), discount));
+      },
+      error: () => this.couponError.set('No se pudo validar el cupón. Intenta nuevamente.')
+    });
   }
 
   onRemoveCoupon(): void {
     this.activeCoupon.set('');
+    this.backendCouponDiscount.set(null);
+    this.couponError.set('');
   }
 
   validateCouponCode(code: string): boolean {
-    return code === 'DISCOUNT10';
+    return isValidCouponCode(code);
   }
 
   // Navigation Methods
   goHome(): void {
-    this.router.navigate(['/']);
+    this.navigateAfterQuantityUpdates('/');
   }
 
   goToOrders(): void {
     if (!this.authService.isLoggedIn()) {
-      alert('Por favor inicia sesión para ver tus órdenes');
+      this.dialogService.alert(
+        'Por favor inicia sesión para ver tus órdenes',
+        'Inicio de sesión requerido',
+        'warning'
+      );
       this.router.navigate(['/']);
       return;
     }
-    this.router.navigate(['/mis-compras']);
+    this.navigateAfterQuantityUpdates('/mis-compras');
   }
 
   goToCheckout(): void {
@@ -188,10 +282,27 @@ export class CartComponent implements OnInit, OnDestroy {
       this.handleError('Cannot proceed to checkout with empty cart');
       return;
     }
-    this.router.navigate(['/checkout']);
+    this.navigateAfterQuantityUpdates('/checkout');
   }
 
   /* Private Methods */
+  private navigateAfterQuantityUpdates(path: string): void {
+    if (this.quantityUpdatesInFlight.value === 0) {
+      this.router.navigate([path]);
+      return;
+    }
+
+    this.quantityUpdatesInFlight.pipe(
+      filter(count => count === 0),
+      take(1),
+      takeUntil(this.destroy$)
+    ).subscribe(() => {
+      if (!this.destroyed && !this.quantityUpdateFailed) {
+        this.router.navigate([path]);
+      }
+    });
+  }
+
   /* authentication and order loading logic */
   private setupAuthStateListener(): void {
     // Listen for storage changes to detect login/logout from other tabs
@@ -211,164 +322,164 @@ export class CartComponent implements OnInit, OnDestroy {
     this.isLoggedIn.set(this.authService.isLoggedIn());
   }
 
-  private loadCurrentOrder(): void {
-    this.isLoading.set(true);
-    this.error.set(null);
+  private loadCurrentOrder(showLoading = true, clearError = true): void {
+    if (showLoading) {
+      this.isLoading.set(true);
+    }
+    if (clearError) {
+      this.error.set(null);
+    }
 
     this.orderService.getCurrentOrder()
       .pipe(
         takeUntil(this.destroy$),
         catchError(error => {
-          this.handleError('Error loading current order', error);
+          const message = error instanceof HttpErrorResponse && error.status === 403
+            ? 'Tu sesión ha expirado. Inicia sesión para cargar el carrito.'
+            : 'Error loading current order';
+          this.handleError(message, error);
+          if (showLoading) {
+            this.isLoading.set(false);
+          }
           return EMPTY;
         })
       )
       .subscribe({
         next: (response) => {
           this.processOrderResponse(response);
-          this.isLoading.set(false);
+          if (showLoading) {
+            this.isLoading.set(false);
+          }
+        },
+        error: () => {
+          if (showLoading) {
+            this.isLoading.set(false);
+          }
         }
       });
   }
 
-  private processOrderResponse(response: ApiResponse<any[]>): void {
-    if (!response.success || !response.data?.length) {
+  private processOrderResponse(response: ApiResponse<any[] | any>): void {
+    const orders = Array.isArray(response.data) ? response.data : response.data ? [response.data] : [];
+
+    if (!response.success || orders.length === 0) {
       console.warn('No current order found or failed to load');
+      for (const [itemId, pendingQuantity] of this.pendingQuantities) {
+        if (pendingQuantity === 0) {
+          this.pendingQuantities.delete(itemId);
+        }
+      }
+      this.orderId = null;
+      this.envio.set(0);
+      this.authoritativeTotal.set(null);
+      this.cartItems.set([]);
+      this.loadRecommendations();
       return;
     }
 
-    const currentOrder = response.data[0];
+    const currentOrder = orders[0];
     this.orderId = currentOrder.id;
+    this.envio.set(Math.max(0, parsePrice(currentOrder.shippingCost)));
+    this.authoritativeTotal.set(parseOptionalPrice(currentOrder.total));
 
-    const mappedItems = this.mapOrderItemsToCartItems(currentOrder.items || []);
+    const serverItems = currentOrder.items || [];
+    this.reconcilePendingQuantities(serverItems);
+    const mappedItems = this.mapOrderItemsToCartItems(serverItems)
+      .filter(item => item.itemId == null || !this.pendingQuantities.has(item.itemId) || (this.pendingQuantities.get(item.itemId) ?? 0) > 0)
+      .map(item => {
+        const pendingQuantity = item.itemId == null ? undefined : this.pendingQuantities.get(item.itemId);
+        return pendingQuantity == null ? item : { ...item, quantity: pendingQuantity };
+      });
     this.cartItems.set(mappedItems);
+    if (mappedItems.length === 0) this.loadRecommendations();
+  }
+
+  private reconcilePendingQuantities(serverItems: any[]): void {
+    for (const [itemId, pendingQuantity] of this.pendingQuantities) {
+      const serverItem = serverItems.find(item => Number(item.id) === itemId);
+      const isConfirmed = pendingQuantity === 0
+        ? !serverItem
+        : Number(serverItem?.quantity) === pendingQuantity;
+
+      if (isConfirmed) {
+        this.pendingQuantities.delete(itemId);
+      }
+    }
   }
 
   private mapOrderItemsToCartItems(orderItems: any[]): CartItem[] {
     return orderItems.map(item => ({
       id: item.id,
       name: item.product.name,
-      price: this.parsePrice(item.product.price),
-      discountedPrice: item.product.discountedPrice,
+      price: parsePrice(item.product.price),
+      previousPrice: parseOptionalPrice(item.price) !== parsePrice(item.product.price)
+        ? parseOptionalPrice(item.price) ?? undefined
+        : undefined,
+      priceChanged: parseOptionalPrice(item.price) != null &&
+        parseOptionalPrice(item.price) !== parsePrice(item.product.price),
+      stock: parseOptionalPrice(item.product.stock) ?? undefined,
       quantity: item.quantity,
       category: item.product.category,
-      image: this.normalizeProductImage(item.product.image),
+      image: normalizeProductImage(item.product.image),
       description: item.product.description,
       itemId: item.id,
       productId: item.product.id
     }));
   }
 
-  private normalizeProductImage(image?: string | null): string {
-    const safeImage = image?.trim();
-
-    if (!safeImage) {
-      return DEFAULT_PRODUCT_IMAGE;
-    }
-
-    if (
-      safeImage.startsWith('http://') ||
-      safeImage.startsWith('https://') ||
-      safeImage.startsWith('/') ||
-      safeImage.startsWith('data:')
-    ) {
-      return safeImage;
-    }
-
-    return `/${safeImage.replace(/^\.?\//, '')}`;
-  }
-
-  private performQuantityUpdate(item: CartItem, newQuantity: number): void {
-    if (!this.orderId) {
-      this.handleError('No order ID available for update');
+  private queueQuantityUpdate(item: CartItem, quantity: number): void {
+    const itemId = item.itemId;
+    if (itemId == null) {
+      this.handleError('Item ID not found for update');
       return;
     }
 
-    this.orderService.addItemToOrder(this.orderId, item.productId!, newQuantity)
-      .pipe(
-        takeUntil(this.destroy$),
-        catchError(error => {
-          this.handleError('Error updating quantity', error);
-          return EMPTY;
-        })
-      )
-      .subscribe({
-        next: (response) => {
-          if (response.success) {
-            this.updateLocalQuantity(item.id, newQuantity);
-          } else {
-            this.handleError(`Failed to update quantity: ${response.message}`);
-          }
-        }
-      });
-  }
-
-  private decrementQuantity(item: CartItem): void {
-    if (!item.itemId) {
-      this.handleError('Item ID not found for decrement');
-      return;
+    this.pendingQuantities.set(itemId, quantity);
+    this.updateLocalQuantity(item.id, quantity);
+    if (this.quantityUpdatesInFlight.value === 0) {
+      this.quantityUpdateFailed = false;
     }
+    this.quantityUpdatesInFlight.next(this.quantityUpdatesInFlight.value + 1);
 
-    if (item.quantity <= 1) {
-      this.removeItem(item.id);
-      return;
-    }
-
-    this.orderService.deleteItemFromOrder(item.itemId)
-      .pipe(
-        takeUntil(this.destroy$),
-        catchError(error => {
-          this.handleError('Error decrementing quantity', error);
-          return EMPTY;
-        })
-      )
-      .subscribe({
-        next: (response) => {
-          if (response.success) {
-            this.updateLocalQuantity(item.id, -1);
-          } else {
-            this.handleError(`Failed to decrement quantity: ${response.message}`);
-          }
-        }
-      });
-  }
-
-  private createBulkDeleteOperations(items: CartItem[]) {
-    return items
-      .filter(item => item.itemId)
-      .map(item =>
-        this.orderService.deleteItemFromOrder(item.itemId!).pipe(
+    let queue = this.quantityQueues.get(itemId);
+    if (!queue) {
+      queue = new Subject<QuantityUpdate>();
+      this.quantityQueues.set(itemId, queue);
+      queue.pipe(
+        concatMap(update => this.orderService.updateItemQuantity(update.itemId, update.quantity).pipe(
+          map(response => ({ response, update })),
           catchError(error => {
-            console.error('Error deleting item:', item.name, error);
-            return of({ success: false, data: null });
-          })
-        )
-      );
-  }
-
-  private performBulkDelete(deleteOperations: any[]): void {
-    if (deleteOperations.length === 0) {
-      this.cartItems.set([]);
-      return;
-    }
-
-    forkJoin(deleteOperations)
-      .pipe(takeUntil(this.destroy$))
-      .subscribe({
-        next: (responses) => {
-          const failedCount = responses.filter(r => !r.success).length;
-          if (failedCount > 0) {
-            console.warn(`${failedCount} items failed to delete from backend`);
+            this.handleQuantityUpdateFailure(update, 'Error updating quantity', error);
+            return EMPTY;
+          }),
+          finalize(() => this.quantityUpdatesInFlight.next(this.quantityUpdatesInFlight.value - 1))
+        )),
+        takeUntil(this.destroy$)
+      ).subscribe({
+        next: result => {
+          if (!result.response.success) {
+            this.handleQuantityUpdateFailure(result.update, `Failed to update quantity: ${result.response.message}`);
+            return;
           }
-          // Clear cart regardless of some failures
-          this.cartItems.set([]);
-        },
-        error: (error) => {
-          this.handleError('Error clearing cart', error);
-          // Still clear the cart locally
-          this.cartItems.set([]);
+
+          const latestQuantity = this.pendingQuantities.get(itemId);
+          if (latestQuantity === result.update.quantity) {
+            this.loadCurrentOrder(false, !this.quantityUpdateFailed);
+          }
         }
       });
+    }
+
+    queue.next({ itemId, cartItemId: item.id, quantity });
+  }
+
+  private handleQuantityUpdateFailure(update: QuantityUpdate, message: string, error?: unknown): void {
+    this.quantityUpdateFailed = true;
+    this.handleError(message, error);
+    if (this.pendingQuantities.get(update.itemId) === update.quantity) {
+      this.pendingQuantities.delete(update.itemId);
+      this.loadCurrentOrder(false, false);
+    }
   }
 
   // Utility Methods
@@ -377,18 +488,23 @@ export class CartComponent implements OnInit, OnDestroy {
   }
 
   private updateLocalQuantity(itemId: number, newQuantity: number): void {
-    this.cartItems.update(items =>
-      items.map(item =>
-        item.id === itemId ? { ...item, quantity: Math.max(1, item.quantity + newQuantity) } : item
-      )
-    );
+    if (newQuantity <= 0) {
+      this.cartItems.update(items => items.filter(item => item.id !== itemId));
+      if (this.cartItems().length === 0) this.loadRecommendations();
+      return;
+    }
+
+    this.cartItems.update(items => items.map(item =>
+      item.id === itemId ? { ...item, quantity: newQuantity } : item
+    ));
   }
 
-  private calculateSubtotal(items: CartItem[]): number {
-    return items.reduce((total, item) => {
-      const price = item.discountedPrice ?? item.price;
-      return total + (price * item.quantity);
-    }, 0);
+  private loadRecommendations(): void {
+    if (!this.productService) return;
+    this.productService.filterProductsQuery({ limit: 4, offset: 0 }).pipe(
+      catchError(() => of({ success: false, data: [], meta: { total: 0, count: 0, appliedFilters: {} } } as any)),
+      takeUntil(this.destroy$)
+    ).subscribe(response => this.recommendedProducts.set(response.success ? response.data || [] : []));
   }
 
   private calculateTotalItems(items: CartItem[]): number {
@@ -402,10 +518,6 @@ export class CartComponent implements OnInit, OnDestroy {
       }
       return total;
     }, 0);
-  }
-
-  private parsePrice(price: string | number): number {
-    return typeof price === 'string' ? parseFloat(price) : price;
   }
 
   private handleError(message: string, error?: any): void {
