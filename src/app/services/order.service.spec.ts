@@ -120,11 +120,9 @@ describe('OrderService', () => {
     request.flush({ success: true, message: 'Checkout details saved; payment has not been processed' });
   });
 
-  it('retries a transient server failure once and can then succeed', fakeAsync(() => {
-    let response: unknown;
-    let failure: unknown;
+  it('does not retry a failed add that may already have reached the server', fakeAsync(() => {
+    let failure: any;
     service.addItemToOrder(8, 12, 1).subscribe({
-      next: value => response = value,
       error: error => failure = error
     });
 
@@ -132,11 +130,10 @@ describe('OrderService', () => {
       status: 503,
       statusText: 'Service Unavailable'
     });
-    tick(150);
-    httpTesting.expectOne('http://localhost:3000/api/orders/8/items').flush({ success: true });
+    tick(200);
+    httpTesting.expectNone('http://localhost:3000/api/orders/8/items');
 
-    expect(response).toEqual({ success: true });
-    expect(failure).toBeUndefined();
+    expect(failure?.status).toBe(503);
   }));
 
   it('stops after the configured retry when a transient request keeps failing', fakeAsync(() => {

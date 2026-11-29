@@ -2,8 +2,8 @@ import { Component, computed, OnInit, signal, OnDestroy } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
 import { Router } from '@angular/router';
-import { Subject, takeUntil, EMPTY, of } from 'rxjs';
-import { catchError, concatMap, map } from 'rxjs/operators';
+import { BehaviorSubject, Subject, takeUntil, EMPTY, of } from 'rxjs';
+import { catchError, concatMap, filter, finalize, map, take } from 'rxjs/operators';
 import { OrderService } from '../../services/order.service';
 import { AuthService } from '../../services/auth.service';
 import { DialogService } from '../../services/dialog.service';
@@ -69,6 +69,9 @@ export class CartComponent implements OnInit, OnDestroy {
   private readonly destroy$ = new Subject<void>();
   private readonly quantityQueues = new Map<number, Subject<QuantityUpdate>>();
   private readonly pendingQuantities = new Map<number, number>();
+  private readonly quantityUpdatesInFlight = new BehaviorSubject(0);
+  private quantityUpdateFailed = false;
+  private destroyed = false;
   private refreshIntervalId: ReturnType<typeof setInterval> | null = null;
 
   // Computed properties
@@ -140,6 +143,7 @@ export class CartComponent implements OnInit, OnDestroy {
   } 
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     if (this.refreshIntervalId) {
       clearInterval(this.refreshIntervalId);
     }
@@ -257,7 +261,7 @@ export class CartComponent implements OnInit, OnDestroy {
 
   // Navigation Methods
   goHome(): void {
-    this.router.navigate(['/']);
+    this.navigateAfterQuantityUpdates('/');
   }
 
   goToOrders(): void {
@@ -270,7 +274,7 @@ export class CartComponent implements OnInit, OnDestroy {
       this.router.navigate(['/']);
       return;
     }
-    this.router.navigate(['/mis-compras']);
+    this.navigateAfterQuantityUpdates('/mis-compras');
   }
 
   goToCheckout(): void {
@@ -278,10 +282,27 @@ export class CartComponent implements OnInit, OnDestroy {
       this.handleError('Cannot proceed to checkout with empty cart');
       return;
     }
-    this.router.navigate(['/checkout']);
+    this.navigateAfterQuantityUpdates('/checkout');
   }
 
   /* Private Methods */
+  private navigateAfterQuantityUpdates(path: string): void {
+    if (this.quantityUpdatesInFlight.value === 0) {
+      this.router.navigate([path]);
+      return;
+    }
+
+    this.quantityUpdatesInFlight.pipe(
+      filter(count => count === 0),
+      take(1),
+      takeUntil(this.destroy$)
+    ).subscribe(() => {
+      if (!this.destroyed && !this.quantityUpdateFailed) {
+        this.router.navigate([path]);
+      }
+    });
+  }
+
   /* authentication and order loading logic */
   private setupAuthStateListener(): void {
     // Listen for storage changes to detect login/logout from other tabs
@@ -301,11 +322,13 @@ export class CartComponent implements OnInit, OnDestroy {
     this.isLoggedIn.set(this.authService.isLoggedIn());
   }
 
-  private loadCurrentOrder(showLoading = true): void {
+  private loadCurrentOrder(showLoading = true, clearError = true): void {
     if (showLoading) {
       this.isLoading.set(true);
     }
-    this.error.set(null);
+    if (clearError) {
+      this.error.set(null);
+    }
 
     this.orderService.getCurrentOrder()
       .pipe(
@@ -413,6 +436,10 @@ export class CartComponent implements OnInit, OnDestroy {
 
     this.pendingQuantities.set(itemId, quantity);
     this.updateLocalQuantity(item.id, quantity);
+    if (this.quantityUpdatesInFlight.value === 0) {
+      this.quantityUpdateFailed = false;
+    }
+    this.quantityUpdatesInFlight.next(this.quantityUpdatesInFlight.value + 1);
 
     let queue = this.quantityQueues.get(itemId);
     if (!queue) {
@@ -422,27 +449,37 @@ export class CartComponent implements OnInit, OnDestroy {
         concatMap(update => this.orderService.updateItemQuantity(update.itemId, update.quantity).pipe(
           map(response => ({ response, update })),
           catchError(error => {
-            this.handleError('Error updating quantity', error);
+            this.handleQuantityUpdateFailure(update, 'Error updating quantity', error);
             return EMPTY;
-          })
+          }),
+          finalize(() => this.quantityUpdatesInFlight.next(this.quantityUpdatesInFlight.value - 1))
         )),
         takeUntil(this.destroy$)
       ).subscribe({
         next: result => {
           if (!result.response.success) {
-            this.handleError(`Failed to update quantity: ${result.response.message}`);
+            this.handleQuantityUpdateFailure(result.update, `Failed to update quantity: ${result.response.message}`);
             return;
           }
 
           const latestQuantity = this.pendingQuantities.get(itemId);
           if (latestQuantity === result.update.quantity) {
-            this.loadCurrentOrder(false);
+            this.loadCurrentOrder(false, !this.quantityUpdateFailed);
           }
         }
       });
     }
 
     queue.next({ itemId, cartItemId: item.id, quantity });
+  }
+
+  private handleQuantityUpdateFailure(update: QuantityUpdate, message: string, error?: unknown): void {
+    this.quantityUpdateFailed = true;
+    this.handleError(message, error);
+    if (this.pendingQuantities.get(update.itemId) === update.quantity) {
+      this.pendingQuantities.delete(update.itemId);
+      this.loadCurrentOrder(false, false);
+    }
   }
 
   // Utility Methods

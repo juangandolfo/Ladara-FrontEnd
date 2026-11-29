@@ -138,7 +138,7 @@ export class OrderService {
     const addItemDto: AddItemToOrderDto = {productId, quantity};
     return this.http.post<AddItemResponse>(`${this.baseUrl}/${orderId}/items`, addItemDto, {
       headers: this.getAuthHeaders()
-    }).pipe(retry({count: 1, delay: error => this.retryTransientRequest(error)}));
+    });
   }
 
   updateItemQuantity(itemId: number, quantity: number): Observable<any> {

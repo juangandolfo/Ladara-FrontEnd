@@ -189,6 +189,67 @@ describe('CartComponent', () => {
     expect(component['cartItems']()[0].quantity).toBe(1);
   });
 
+  it('waits for queued quantity updates before navigating home', () => {
+    const first = new Subject<any>();
+    const second = new Subject<any>();
+    const navigate = jasmine.createSpy('navigate');
+    const updateItemQuantity = jest.fn().mockReturnValueOnce(first).mockReturnValueOnce(second);
+    const component = new CartComponent(
+      { navigate } as any,
+      { updateItemQuantity, getCurrentOrder: () => NEVER } as any,
+      { isLoggedIn: () => true } as any
+    );
+    component.cartItems.set([
+      { id: 7, itemId: 99, name: 'Soap', price: 10, quantity: 1, category: 'Health' }
+    ]);
+
+    component.updateQuantity(7, 1);
+    component.updateQuantity(7, 1);
+    component.goHome();
+    expect(navigate).not.toHaveBeenCalled();
+
+    first.next({ success: true });
+    first.complete();
+    expect(updateItemQuantity).toHaveBeenCalledWith(99, 3);
+    expect(navigate).not.toHaveBeenCalled();
+
+    second.next({ success: true });
+    second.complete();
+    expect(navigate).toHaveBeenCalledWith(['/']);
+    component.ngOnDestroy();
+  });
+
+  it('stays on the cart and reports an error if an update fails while navigating', () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const response = new Subject<any>();
+    const navigate = jasmine.createSpy('navigate');
+    const component = new CartComponent(
+      { navigate } as any,
+      {
+        updateItemQuantity: () => response,
+        getCurrentOrder: () => of({
+          success: true,
+          data: [{ id: 12, items: [{ id: 99, quantity: 1, product: { id: 5, name: 'Soap', price: 10, category: 'Health' } }] }]
+        })
+      } as any,
+      { isLoggedIn: () => true } as any
+    );
+    component.cartItems.set([
+      { id: 7, itemId: 99, name: 'Soap', price: 10, quantity: 1, category: 'Health' }
+    ]);
+
+    component.updateQuantity(7, 1);
+    component.goHome();
+    response.error(new Error('offline'));
+
+    expect(navigate).not.toHaveBeenCalled();
+    expect(component.error()).toBe('Error updating quantity');
+    expect(component.cartItems()[0].quantity).toBe(1);
+    component.goHome();
+    expect(navigate).toHaveBeenCalledWith(['/']);
+    component.ngOnDestroy();
+  });
+
   it('clears the cart through the dedicated current-cart operation', () => {
     const clearCurrentCart = jasmine.createSpy('clearCurrentCart').and.returnValue(of({ success: true }));
     const updateItemQuantity = jasmine.createSpy('updateItemQuantity').and.returnValue(of({ success: true }));
@@ -274,7 +335,8 @@ describe('CartComponent', () => {
       { navigate: jasmine.createSpy('navigate') } as any,
       {
         updateItemQuantity: () => throwError(() => new Error('sync failure')),
-        clearCurrentCart: () => throwError(() => new Error('sync failure'))
+        clearCurrentCart: () => throwError(() => new Error('sync failure')),
+        getCurrentOrder: () => NEVER
       } as any,
       { isLoggedIn: () => true } as any
     );
