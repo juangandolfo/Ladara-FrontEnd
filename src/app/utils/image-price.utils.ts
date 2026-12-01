@@ -13,6 +13,10 @@ export function normalizeProductImage(image?: string | null): string {
     return APP_CONFIG.DEFAULT_PRODUCT_IMAGE;
   }
 
+  if (safeImage.startsWith('/uploads/products/')) {
+    return `${APP_CONFIG.PRODUCT_API_ORIGIN}${safeImage}`;
+  }
+
   if (
     safeImage.startsWith('http://') ||
     safeImage.startsWith('https://') ||

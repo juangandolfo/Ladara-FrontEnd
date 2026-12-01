@@ -2,6 +2,15 @@
 
 This project was generated using [Angular CLI](https://github.com/angular/angular-cli) version 20.1.6.
 
+## Administrator product creation
+
+Administrators can create products from the dashboard. Name, category, price
+and stock are required; description, product code and one product-card image
+are optional. Select an image using the file picker or drag and drop it.
+The backend accepts JPEG, PNG and WebP files up to 5 MB and stores uploads
+locally; see the backend documentation for persistence requirements. Product
+creation is protected by the administrator guard and by backend authorization.
+
 ## Development server
 
 To start a local development server, run:

@@ -36,4 +36,22 @@ describe('ProductService', () => {
     expect(request.request.headers.get('Content-Type')).toBe('application/json');
     request.flush({ success: true, data: ['Health'] });
   });
+
+  it('creates a product with an optional image using authenticated multipart data', () => {
+    const create = Object.getOwnPropertyDescriptor(ProductService.prototype, 'createProduct')?.value;
+    expect(typeof create).toBe('function');
+    if (typeof create !== 'function') return;
+
+    const image = new File(['image'], 'product.png', {type: 'image/png'});
+    create.call(service, {name: 'Guantes', price: 12, stock: 3, category: 'Salud'}, image).subscribe();
+    const request = httpTesting.expectOne('http://localhost:3000/api/products');
+    expect(request.request.method).toBe('POST');
+    expect(request.request.headers.get('Authorization')).toBe('Bearer product-token');
+    expect(request.request.headers.has('Content-Type')).toBeFalse();
+    const body = request.request.body as FormData;
+    expect(body.get('name')).toBe('Guantes');
+    expect(body.get('price')).toBe('12');
+    expect(body.get('image')).toBe(image);
+    request.flush({success: true, data: {id: 1}});
+  });
 });

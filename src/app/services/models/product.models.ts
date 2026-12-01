@@ -1,5 +1,14 @@
 import {ApiResponse} from './base.model';
 
+export interface CreateProductDto {
+  name: string;
+  price: number;
+  stock: number;
+  category: string;
+  description?: string;
+  code?: string;
+}
+
 export interface ProductFilterDto {
   id?: number;
   name?: string;
@@ -29,7 +38,7 @@ export interface Product {
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
-  image: string;
+  image: string | null;
   discountedPrice: number;
   deletedAt?: string;
   sku?: string;

@@ -6,6 +6,7 @@ import {CheckoutComponent} from './components/checkout/checkout.component';
 import {MyOrdersComponent} from './components/my-orders/my-orders.component';
 import {ContactComponent} from './components/contact/contact.component';
 import {AdminDashboardGuard, AdminHomeRedirectGuard, AuthGuard} from './guards/auth.guard';
+import {ProductCreateComponent} from './components/product-create/product-create.component';
 
 export const routes: Routes = [
   {
@@ -16,6 +17,11 @@ export const routes: Routes = [
   {
     path: 'dashboard',
     component: DashboardComponent,
+    canActivate: [AdminDashboardGuard]
+  },
+  {
+    path: 'dashboard/productos/nuevo',
+    component: ProductCreateComponent,
     canActivate: [AdminDashboardGuard]
   },
   {

@@ -1,8 +1,15 @@
 import { of, throwError } from 'rxjs';
 import { AuthService } from '../services/auth.service';
 import { AdminDashboardGuard, AdminHomeRedirectGuard, AuthGuard } from './auth.guard';
+import { routes } from '../app.routes';
 
 describe('Admin guards', () => {
+  it('protects the product creation route with the admin guard', () => {
+    const route = routes.find(candidate => candidate.path === 'dashboard/productos/nuevo');
+    expect(route).toBeDefined();
+    expect(route?.canActivate).toContain(AdminDashboardGuard);
+  });
+
   let router: { navigate: jasmine.Spy };
 
   beforeEach(() => {

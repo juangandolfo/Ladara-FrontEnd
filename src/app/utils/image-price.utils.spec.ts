@@ -18,6 +18,11 @@ describe('image-price.utils', () => {
       expect(normalizeProductImage('/already-rooted.jpg')).toBe('/already-rooted.jpg');
     });
 
+    it('resolves backend product uploads against the API origin', () => {
+      expect(normalizeProductImage('/uploads/products/item.png'))
+        .toBe('http://localhost:3000/uploads/products/item.png');
+    });
+
     it('roots a plain filename and strips a leading "./"', () => {
       expect(normalizeProductImage('soap.jpg')).toBe('/soap.jpg');
       expect(normalizeProductImage('./soap.jpg')).toBe('/soap.jpg');
